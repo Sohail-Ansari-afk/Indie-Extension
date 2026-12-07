@@ -34,14 +34,32 @@ class Vidbox :
     override val name = "Vidbox"
 
     private val preferences: SharedPreferences by getPreferencesLazy {
+        val currentBaseUrl = getString(PREF_BASE_URL_KEY, null)
+        if (currentBaseUrl == null ||
+            currentBaseUrl.isBlank() ||
+            currentBaseUrl.contains("vidbox.vc") ||
+            currentBaseUrl.contains("vidbox.pages.dev") ||
+            currentBaseUrl.contains("videasy.to") ||
+            currentBaseUrl.contains("videasy.net") ||
+            currentBaseUrl.trimEnd('/') == "https://vidy.st"
+        ) {
+            edit().putString(PREF_BASE_URL_KEY, DEFAULT_BASE_URL).apply()
+        }
+
         val currentApiUrl = getString(PREF_API_URL_KEY, null)
-        if (currentApiUrl == null || currentApiUrl == "https://api.themoviedb.org/3") {
+        if (currentApiUrl == null || currentApiUrl == "https://db.speedracelight.com/3" || currentApiUrl.isBlank()) {
             edit().putString(PREF_API_URL_KEY, DEFAULT_API_URL).apply()
         }
 
         val currentKey = getString(PREF_TMDB_KEY, null)
         if (currentKey == null || currentKey == "4bbdaeed1e7eb5a9cb84e7235fe52422" || currentKey.isBlank()) {
             edit().putString(PREF_TMDB_KEY, DEFAULT_TMDB_KEY).apply()
+        }
+
+        val savedServers = getStringSet(PREF_SERVERS_KEY, null)
+        if (savedServers != null && savedServers.any { it !in VidboxExtractor.SERVER_DISPLAY_NAMES }) {
+            val migrated = savedServers.filterTo(mutableSetOf()) { it in VidboxExtractor.SERVER_DISPLAY_NAMES }
+            edit().putStringSet(PREF_SERVERS_KEY, migrated.ifEmpty { PREF_SERVERS_DEFAULT }).apply()
         }
     }
 
@@ -72,7 +90,7 @@ class Vidbox :
         val isTmdbOfficial = base.contains("themoviedb.org", ignoreCase = true)
 
         val urlBuilder = "$base/$endpoint".toHttpUrl().newBuilder()
-        if (isTmdbOfficial) {
+        if (isTmdbOfficial || tmdbApiKey.isNotBlank()) {
             urlBuilder.addQueryParameter("api_key", tmdbApiKey)
         }
         for ((key, value) in queryParams) {
@@ -330,10 +348,10 @@ class Vidbox :
 
     companion object {
         private const val PREF_BASE_URL_KEY = "override_base_url"
-        private const val DEFAULT_BASE_URL = "https://vidbox.vc/home"
+        private const val DEFAULT_BASE_URL = "https://www.vidy.st"
 
         private const val PREF_API_URL_KEY = "override_api_url"
-        private const val DEFAULT_API_URL = "https://db.speedracelight.com/3"
+        private const val DEFAULT_API_URL = "https://api.themoviedb.org/3"
 
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_SERVERS_KEY = "enabled_servers"

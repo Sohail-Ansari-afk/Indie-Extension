@@ -14,6 +14,7 @@ import keiyoushi.utils.bodyString
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -64,44 +65,47 @@ class VidboxExtractor(
         }.getOrNull() ?: return emptyList()
 
         val videoList = eligibleServers.parallelCatchingFlatMap { server ->
-            try {
-                val seasonId = if (isMovie) "1" else pathParts.getOrElse(2) { "1" }
-                val episodeId = if (isMovie) "1" else pathParts.getOrElse(3) { "1" }
+            withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+                try {
+                    val seasonId = if (isMovie) "1" else pathParts.getOrElse(2) { "1" }
+                    val episodeId = if (isMovie) "1" else pathParts.getOrElse(3) { "1" }
 
-                val serverUrl = server.apiBase.toHttpUrl().newBuilder().apply {
-                    addPathSegments(server.path)
-                    addPathSegment("sources-with-title")
-                    addEncodedQueryParameter("title", doubleEncode(title))
-                    addQueryParameter("mediaType", if (isMovie) "movie" else "tv")
-                    addQueryParameter("year", year)
-                    addQueryParameter("episodeId", episodeId)
-                    addQueryParameter("seasonId", seasonId)
-                    addQueryParameter("tmdbId", tmdbId)
-                    if (imdbId.isNotBlank()) addQueryParameter("imdbId", imdbId)
-                    if (server.language != null) addQueryParameter("language", server.language)
-                    addQueryParameter("enc", "2")
-                    addQueryParameter("seed", seed)
-                }.build()
+                    val serverUrl = server.apiBase.toHttpUrl().newBuilder().apply {
+                        addPathSegments(server.path)
+                        addPathSegment("sources")
+                        addEncodedQueryParameter("title", doubleEncode(title))
+                        addQueryParameter("mediaType", if (isMovie) "movie" else "tv")
+                        addQueryParameter("year", year)
+                        addQueryParameter("episodeId", episodeId)
+                        addQueryParameter("seasonId", seasonId)
+                        addQueryParameter("tmdbId", tmdbId)
+                        if (imdbId.isNotBlank()) addQueryParameter("imdbId", imdbId)
+                        if (server.language != null) addQueryParameter("language", server.language)
+                        addQueryParameter("enc", "2")
+                        addQueryParameter("seed", seed)
+                    }.build()
 
-                val encryptedText = client.newCall(
-                    GET(serverUrl.toString(), backendHeaders),
-                ).awaitSuccess().bodyString()
+                    val encryptedText = client.newCall(
+                        GET(serverUrl.toString(), backendHeaders),
+                    ).awaitSuccess().bodyString()
 
-                val requestBody = mapOf(
-                    "text" to encryptedText,
-                    "id" to tmdbId,
-                    "seed" to seed,
-                ).toJsonRequestBody()
+                    val requestBody = mapOf(
+                        "text" to encryptedText,
+                        "id" to tmdbId,
+                        "seed" to seed,
+                    ).toJsonRequestBody()
 
-                val decrypted = client.newCall(POST(DECRYPTION_API_URL, body = requestBody))
-                    .awaitSuccess()
-                    .parseAs<VideasyDecryptionDto>()
-                    .result
+                    val decrypted = client.newCall(POST(DECRYPTION_API_URL, body = requestBody))
+                        .awaitSuccess()
+                        .parseAs<VideasyDecryptionDto>()
+                        .result
+                        ?: return@withTimeoutOrNull emptyList()
 
-                buildVideos(server, decrypted, baseUrl)
-            } catch (_: Throwable) {
-                emptyList()
-            }
+                    buildVideos(server, decrypted, baseUrl)
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            }.orEmpty()
         }
 
         return videoList.sortedWith(
@@ -199,8 +203,10 @@ class VidboxExtractor(
             Track(u, l)
         }
 
-        val videoHeaders = Headers.Builder()
-            .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        val streamOrigin = getOrigin(baseUrl)
+        val videoHeaders = headers.newBuilder()
+            .set("Referer", "$streamOrigin/")
+            .set("Origin", streamOrigin)
             .build()
 
         // FIX-2: When qualityFilter produces zero results (Videasy returned
@@ -224,29 +230,18 @@ class VidboxExtractor(
                     .flatMap { source ->
                         val rawQuality = source.quality?.takeIf { it.isNotBlank() } ?: "Auto"
                         val lower = source.url.lowercase()
-                        val isHls = ".m3u8" in lower
                         val isDash = ".mpd" in lower
+                        val isDirectVideo = ".mp4" in lower || ".mkv" in lower || ".webm" in lower || ".avi" in lower
 
-                        // FIX-1: full expansion decision tree, matching Cineby reference.
-                        // A source needs HLS expansion when:
-                        //   - URL extension is .m3u8 or .mpd, OR
-                        //   - quality is a generic placeholder ("original","video","hls"…), OR
-                        //   - quality is a language name (always a master playlist), OR
-                        //   - server is Breach (m4uhd returns master playlists without extension), OR
-                        //   - quality is NOT a real resolution AND any of the above
-                        // A source does NOT need expansion when quality is "1080p","720p","480" etc.
-                        val isGeneric = isGenericQuality(rawQuality)
-                        val isLang = isLanguageQuality(server, rawQuality)
-                        val needsExpansion = (
-                            !isRealResolution(rawQuality) &&
-                                (isHls || isDash || isGeneric || isLang)
-                            ) || server.displayName == "Breach"
+                        // Expand non-resolution labels (e.g. "Auto", "Streamwish", "German")
+                        // unless the URL is already a DASH manifest or direct video file.
+                        val needsExpansion = !isRealResolution(rawQuality) && !isDash && !isDirectVideo
 
                         if (needsExpansion) {
                             val expanded = runCatching {
                                 playlistUtils.extractFromHls(
                                     playlistUrl = source.url,
-                                    referer = "",
+                                    referer = "$streamOrigin/",
                                     videoNameGen = { q ->
                                         buildVideoLabel(server, q, source.url, subtitles.size)
                                     },
@@ -298,7 +293,7 @@ class VidboxExtractor(
             decrypted.url != null -> {
                 playlistUtils.extractFromHls(
                     playlistUrl = decrypted.url,
-                    referer = "",
+                    referer = "$streamOrigin/",
                     videoNameGen = { q ->
                         buildVideoLabel(server, q, decrypted.url, subtitles.size)
                     },
@@ -332,7 +327,7 @@ class VidboxExtractor(
 
         val lower = url.lowercase()
         val container = when {
-            ".m3u8" in lower -> "HLS"
+            ".m3u8" in lower || ".m3u" in lower -> "HLS"
             ".mpd" in lower -> "DASH"
             ".mkv" in lower -> "MKV"
             ".mp4" in lower -> "MP4"
@@ -349,9 +344,10 @@ class VidboxExtractor(
     // ─── Companions ───────────────────────────────────────────────────────────
 
     companion object {
-        private const val VIDEASY_API_BASE = "https://api.speedracelight.com"
+        private const val VIDEASY_API_BASE = "https://api.wecollege.net"
         private const val DECRYPTION_API_URL = "https://enc-dec.app/api/dec-videasy"
         private const val HEX = "0123456789ABCDEF"
+        private const val SERVER_TIMEOUT_MS = 10_000L
 
         private val qualityRegex = Regex("""(\d{3,4})[pP]?""")
 
@@ -371,62 +367,117 @@ class VidboxExtractor(
 
         val VIDEASY_SERVERS = listOf(
             VideasyServer(
-                displayName = "Yoru",
+                displayName = "Miami",
                 apiBase = VIDEASY_API_BASE,
-                path = "cdn",
+                path = "miami",
                 mayHave4K = true,
                 audioLabel = "Original",
             ),
             VideasyServer(
-                displayName = "Cypher",
+                displayName = "Boise",
                 apiBase = VIDEASY_API_BASE,
-                path = "downloader2",
+                path = "boise",
+                mayHave4K = true,
                 audioLabel = "Original",
             ),
             VideasyServer(
-                displayName = "Breach",
+                displayName = "Vegas",
                 apiBase = VIDEASY_API_BASE,
-                path = "m4uhd",
+                path = "vegas",
                 audioLabel = "Original",
             ),
             VideasyServer(
-                displayName = "Neon",
+                displayName = "Reno",
                 apiBase = VIDEASY_API_BASE,
-                path = "vsrc",
+                path = "reno",
                 audioLabel = "Original",
             ),
             VideasyServer(
-                displayName = "Vyse",
+                displayName = "Oakland",
                 apiBase = VIDEASY_API_BASE,
-                path = "hdmovie",
+                path = "oakland",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Seattle",
+                apiBase = VIDEASY_API_BASE,
+                path = "seattle",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Phoenix",
+                apiBase = VIDEASY_API_BASE,
+                path = "phoenix",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Atlanta",
+                apiBase = VIDEASY_API_BASE,
+                path = "atlanta",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Portland",
+                apiBase = VIDEASY_API_BASE,
+                path = "portland",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Austin",
+                apiBase = VIDEASY_API_BASE,
+                path = "austin",
                 qualityFilter = "English",
                 audioLabel = "Original",
             ),
             VideasyServer(
-                displayName = "Killjoy",
+                displayName = "Dallas",
                 apiBase = VIDEASY_API_BASE,
-                path = "meine",
+                path = "dallas",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Tampa",
+                apiBase = VIDEASY_API_BASE,
+                path = "tampa",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Orlando",
+                apiBase = VIDEASY_API_BASE,
+                path = "orlando",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Munich",
+                apiBase = VIDEASY_API_BASE,
+                path = "munich",
                 language = "german",
                 audioLabel = "German",
             ),
             VideasyServer(
-                displayName = "Fade",
+                displayName = "Berlin",
                 apiBase = VIDEASY_API_BASE,
-                path = "hdmovie",
+                path = "berlin",
+                audioLabel = "German",
+            ),
+            VideasyServer(
+                displayName = "Paris",
+                apiBase = VIDEASY_API_BASE,
+                path = "paris",
+                audioLabel = "French",
+            ),
+            VideasyServer(
+                displayName = "Delhi",
+                apiBase = VIDEASY_API_BASE,
+                path = "delhi",
                 qualityFilter = "Hindi",
                 audioLabel = "Hindi",
             ),
             VideasyServer(
-                displayName = "Omen",
+                displayName = "Cancun",
                 apiBase = VIDEASY_API_BASE,
-                path = "lamovie",
+                path = "cancun",
                 audioLabel = "Spanish",
-            ),
-            VideasyServer(
-                displayName = "Raze",
-                apiBase = VIDEASY_API_BASE,
-                path = "superflix",
-                audioLabel = "Portuguese",
             ),
         )
 

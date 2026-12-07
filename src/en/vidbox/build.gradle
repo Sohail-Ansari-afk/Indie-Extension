@@ -2,7 +2,7 @@ ext {
     extName = 'Vidbox'
     extClass = '.Vidbox'
     libVersion = 16
-    extVersionCode = 8
+    extVersionCode = 11
     isNsfw = false
 }
 

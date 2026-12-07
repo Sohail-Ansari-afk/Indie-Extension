@@ -141,7 +141,7 @@ data class SeedDto(
 @Serializable
 data class VideasyDecryptionDto(
     val status: Int = 0,
-    val result: VideasyDecryptedResult,
+    val result: VideasyDecryptedResult? = null,
 )
 
 @Serializable
@@ -154,7 +154,7 @@ data class VideasyDecryptedResult(
 
 @Serializable
 data class VideasySourceDto(
-    val url: String,
+    val url: String = "",
     val quality: String? = null,
 )
 
