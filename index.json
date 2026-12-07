@@ -1,0 +1,38 @@
+[
+  {
+    "name": "Aniyomi: Vidbox",
+    "pkg": "eu.kanade.tachiyomi.animeextension.en.vidbox",
+    "apk": "aniyomi-en.vidbox-v16.11.apk",
+    "lang": "en",
+    "code": 11,
+    "version": "16.11",
+    "nsfw": 0,
+    "sources": [
+      {
+        "name": "Vidbox",
+        "lang": "en",
+        "id": "9082661136976199656",
+        "baseUrl": "https://www.vidy.st",
+        "versionId": 1
+      }
+    ]
+  },
+  {
+    "name": "Aniyomi: HindiDrama",
+    "pkg": "eu.kanade.tachiyomi.animeextension.hi.hindidrama",
+    "apk": "aniyomi-hi.hindidrama-v14.1.apk",
+    "lang": "hi",
+    "code": 1,
+    "version": "14.1",
+    "nsfw": 0,
+    "sources": [
+      {
+        "name": "HindiDrama",
+        "lang": "hi",
+        "id": "3229113980094806406",
+        "baseUrl": "https://hindidrama.net",
+        "versionId": 1
+      }
+    ]
+  }
+]
