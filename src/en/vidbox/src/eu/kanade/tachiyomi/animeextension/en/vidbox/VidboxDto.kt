@@ -178,3 +178,36 @@ data class VideasyServer(
     val audioLabel: String? = null,
     val qualityFilter: String? = null,
 )
+
+// ============================ Vidnest (promox) ============================
+@Serializable
+data class VidnestEncryptedDto(
+    val v: Int = 0,
+    val n: String? = null,
+    val d: String? = null,
+)
+
+@Serializable
+data class VidnestResponseDto(
+    val url: String? = null,
+    val quality: String? = null,
+    val type: String? = null,
+    val headers: Map<String, String>? = null,
+    val streams: List<VidnestStreamDto>? = null,
+    val subtitles: List<SubtitleDto> = emptyList(),
+)
+
+@Serializable
+data class VidnestStreamDto(
+    val url: String = "",
+    val quality: String? = null,
+    val language: String? = null,
+    val type: String? = null,
+    val headers: Map<String, String>? = null,
+)
+
+data class VidnestServer(
+    val displayName: String,
+    val pathPrefix: String,
+    val audioLabel: String? = null,
+)

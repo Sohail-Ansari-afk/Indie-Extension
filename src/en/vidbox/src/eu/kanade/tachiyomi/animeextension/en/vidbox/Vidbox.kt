@@ -41,7 +41,7 @@ class Vidbox :
             currentBaseUrl.contains("vidbox.pages.dev") ||
             currentBaseUrl.contains("videasy.to") ||
             currentBaseUrl.contains("videasy.net") ||
-            currentBaseUrl.trimEnd('/') == "https://vidy.st"
+            currentBaseUrl.contains("vidy.st")
         ) {
             edit().putString(PREF_BASE_URL_KEY, DEFAULT_BASE_URL).apply()
         }
@@ -57,9 +57,19 @@ class Vidbox :
         }
 
         val savedServers = getStringSet(PREF_SERVERS_KEY, null)
-        if (savedServers != null && savedServers.any { it !in VidboxExtractor.SERVER_DISPLAY_NAMES }) {
-            val migrated = savedServers.filterTo(mutableSetOf()) { it in VidboxExtractor.SERVER_DISPLAY_NAMES }
-            edit().putStringSet(PREF_SERVERS_KEY, migrated.ifEmpty { PREF_SERVERS_DEFAULT }).apply()
+        if (savedServers != null) {
+            val valid = savedServers.filterTo(mutableSetOf()) { it in VidboxExtractor.SERVER_DISPLAY_NAMES }
+            if (!getBoolean(PREF_VIDNEST_MIGRATED_KEY, false)) {
+                valid.addAll(VidboxExtractor.VIDNEST_SERVER_NAMES)
+                edit()
+                    .putStringSet(PREF_SERVERS_KEY, valid.ifEmpty { PREF_SERVERS_DEFAULT })
+                    .putBoolean(PREF_VIDNEST_MIGRATED_KEY, true)
+                    .apply()
+            } else if (savedServers.any { it !in VidboxExtractor.SERVER_DISPLAY_NAMES }) {
+                edit().putStringSet(PREF_SERVERS_KEY, valid.ifEmpty { PREF_SERVERS_DEFAULT }).apply()
+            }
+        } else if (!getBoolean(PREF_VIDNEST_MIGRATED_KEY, false)) {
+            edit().putBoolean(PREF_VIDNEST_MIGRATED_KEY, true).apply()
         }
     }
 
@@ -83,7 +93,9 @@ class Vidbox :
     private val extractor by lazy { VidboxExtractor(client, headers) }
 
     override fun headersBuilder(): Headers.Builder = Headers.Builder()
-        .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36")
+        .add("Accept", "*/*")
+        .add("Accept-Language", "en-US,en;q=0.9")
 
     private fun buildApiUrl(endpoint: String, vararg queryParams: Pair<String, String>): String {
         val base = apiUrl.trimEnd('/')
@@ -331,7 +343,7 @@ class Vidbox :
         screen.addSetPreference(
             key = PREF_SERVERS_KEY,
             title = "Enabled Video Servers",
-            entries = VidboxExtractor.VIDEASY_SERVERS.map { "${it.displayName} (${it.audioLabel ?: "Original"})" },
+            entries = VidboxExtractor.ALL_SERVER_ENTRIES,
             entryValues = VidboxExtractor.SERVER_DISPLAY_NAMES,
             default = PREF_SERVERS_DEFAULT,
             summary = "Select servers to enable for stream extraction",
@@ -348,13 +360,14 @@ class Vidbox :
 
     companion object {
         private const val PREF_BASE_URL_KEY = "override_base_url"
-        private const val DEFAULT_BASE_URL = "https://www.vidy.st"
+        private const val DEFAULT_BASE_URL = "https://vidbox.ac"
 
         private const val PREF_API_URL_KEY = "override_api_url"
         private const val DEFAULT_API_URL = "https://api.themoviedb.org/3"
 
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_SERVERS_KEY = "enabled_servers"
+        private const val PREF_VIDNEST_MIGRATED_KEY = "migrated_vidnest_v1"
         private val PREF_SERVERS_DEFAULT = VidboxExtractor.SERVER_DISPLAY_NAMES.toSet()
 
         private const val PREF_TMDB_KEY = "tmdb_api_key"

@@ -2,9 +2,13 @@ package eu.kanade.tachiyomi.animeextension.en.vidbox.extractors
 
 import aniyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.animeextension.en.vidbox.SeedDto
+import eu.kanade.tachiyomi.animeextension.en.vidbox.SubtitleDto
 import eu.kanade.tachiyomi.animeextension.en.vidbox.VideasyDecryptedResult
 import eu.kanade.tachiyomi.animeextension.en.vidbox.VideasyDecryptionDto
 import eu.kanade.tachiyomi.animeextension.en.vidbox.VideasyServer
+import eu.kanade.tachiyomi.animeextension.en.vidbox.VidnestEncryptedDto
+import eu.kanade.tachiyomi.animeextension.en.vidbox.VidnestResponseDto
+import eu.kanade.tachiyomi.animeextension.en.vidbox.VidnestServer
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
@@ -14,10 +18,19 @@ import keiyoushi.utils.bodyString
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okio.ByteString.Companion.decodeBase64
+import okio.ByteString.Companion.toByteString
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class VidboxExtractor(
     private val client: OkHttpClient,
@@ -26,9 +39,8 @@ class VidboxExtractor(
 
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
-    // FIX-3: preserve exact origin string — don't strip www or modify the host.
-    // Some stream CDNs validate the Referer against an exact-match allowlist;
-    // stripping www causes a 403 on the m3u8 fetch even when seed/sources succeed.
+    private val secureRandom = SecureRandom()
+
     private fun getOrigin(url: String): String = url.toHttpUrl().run { "$scheme://$host" }
 
     suspend fun videosFromUrl(
@@ -43,19 +55,86 @@ class VidboxExtractor(
         val pathParts = path.split("/")
         val isMovie = pathParts.first() == "movie"
         val tmdbId = pathParts[1]
+        val seasonId = if (isMovie) "1" else pathParts.getOrElse(2) { "1" }
+        val episodeId = if (isMovie) "1" else pathParts.getOrElse(3) { "1" }
 
-        val eligibleServers = VIDEASY_SERVERS.filter { server ->
+        val eligibleVideasy = VIDEASY_SERVERS.filter { server ->
             (!server.movieOnly || isMovie) &&
                 (enabledServers.isEmpty() || server.displayName in enabledServers)
         }
+        val eligibleVidnest = VIDNEST_SERVERS.filter { server ->
+            enabledServers.isEmpty() || server.displayName in enabledServers
+        }
 
-        if (eligibleServers.isEmpty()) return emptyList()
+        if (eligibleVideasy.isEmpty() && eligibleVidnest.isEmpty()) return emptyList()
 
-        // Use the exact baseUrl origin — do not manipulate it further.
-        val apiOrigin = getOrigin(baseUrl)
+        val videoList = coroutineScope {
+            val videasyDeferred = async {
+                if (eligibleVideasy.isEmpty()) {
+                    emptyList()
+                } else {
+                    extractVideasyVideos(
+                        servers = eligibleVideasy,
+                        isMovie = isMovie,
+                        tmdbId = tmdbId,
+                        seasonId = seasonId,
+                        episodeId = episodeId,
+                        title = title,
+                        year = year,
+                        imdbId = imdbId,
+                        baseUrl = baseUrl,
+                    )
+                }
+            }
+            val vidnestDeferred = async {
+                if (eligibleVidnest.isEmpty()) {
+                    emptyList()
+                } else {
+                    extractVidnestVideos(
+                        servers = eligibleVidnest,
+                        isMovie = isMovie,
+                        tmdbId = tmdbId,
+                        seasonId = seasonId,
+                        episodeId = episodeId,
+                    )
+                }
+            }
+            videasyDeferred.await() + vidnestDeferred.await()
+        }
+
+        return videoList
+            .distinctBy { it.videoUrl }
+            .sortedWith(
+                compareByDescending<Video> {
+                    it.videoTitle.contains(qualityPref, ignoreCase = true) ||
+                        (qualityPref == "2160" && it.videoTitle.contains("4k", ignoreCase = true))
+                }.thenByDescending {
+                    extractQualityValue(it.videoTitle)
+                },
+            )
+    }
+
+    private suspend fun extractVideasyVideos(
+        servers: List<VideasyServer>,
+        isMovie: Boolean,
+        tmdbId: String,
+        seasonId: String,
+        episodeId: String,
+        title: String,
+        year: String,
+        imdbId: String,
+        baseUrl: String,
+    ): List<Video> {
+        val apiOrigin = if (baseUrl.contains("vidy.st", ignoreCase = true)) {
+            getOrigin(baseUrl)
+        } else {
+            VIDY_ORIGIN
+        }
         val backendHeaders = headers.newBuilder()
             .set("Referer", "$apiOrigin/")
             .set("Origin", apiOrigin)
+            .set("Accept", "*/*")
+            .set("Accept-Language", "en-US,en;q=0.9")
             .build()
 
         val seed = runCatching {
@@ -64,12 +143,9 @@ class VidboxExtractor(
             ).awaitSuccess().parseAs<SeedDto>().seed
         }.getOrNull() ?: return emptyList()
 
-        val videoList = eligibleServers.parallelCatchingFlatMap { server ->
+        return servers.parallelCatchingFlatMap { server ->
             withTimeoutOrNull(SERVER_TIMEOUT_MS) {
                 try {
-                    val seasonId = if (isMovie) "1" else pathParts.getOrElse(2) { "1" }
-                    val episodeId = if (isMovie) "1" else pathParts.getOrElse(3) { "1" }
-
                     val serverUrl = server.apiBase.toHttpUrl().newBuilder().apply {
                         addPathSegments(server.path)
                         addPathSegment("sources")
@@ -101,21 +177,156 @@ class VidboxExtractor(
                         .result
                         ?: return@withTimeoutOrNull emptyList()
 
-                    buildVideos(server, decrypted, baseUrl)
+                    buildVideos(server, decrypted, apiOrigin)
                 } catch (_: Throwable) {
                     emptyList()
                 }
             }.orEmpty()
         }
+    }
 
-        return videoList.sortedWith(
-            compareByDescending<Video> {
-                it.videoTitle.contains(qualityPref, ignoreCase = true) ||
-                    (qualityPref == "2160" && it.videoTitle.contains("4k", ignoreCase = true))
-            }.thenByDescending {
-                extractQualityValue(it.videoTitle)
+    // ─── Vidnest (promox.vidnest.fun) ─────────────────────────────────────────
+
+    private suspend fun extractVidnestVideos(
+        servers: List<VidnestServer>,
+        isMovie: Boolean,
+        tmdbId: String,
+        seasonId: String,
+        episodeId: String,
+    ): List<Video> {
+        val apiHeaders = headers.newBuilder()
+            .set("Referer", "$VIDNEST_ORIGIN/")
+            .set("Origin", VIDNEST_ORIGIN)
+            .set("Accept", "*/*")
+            .set("Accept-Language", "en-US,en;q=0.9")
+            .build()
+
+        return servers.parallelCatchingFlatMap { server ->
+            withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+                try {
+                    val mediaPath = if (isMovie) {
+                        "${server.pathPrefix}/movie/$tmdbId"
+                    } else {
+                        "${server.pathPrefix}/tv/$tmdbId/$seasonId/$episodeId"
+                    }
+                    val url = "$VIDNEST_API_BASE/$mediaPath?_n=${generateNonce()}"
+                    val body = client.newCall(GET(url, apiHeaders)).awaitSuccess().bodyString()
+                    val response = decodeVidnestResponse(body) ?: return@withTimeoutOrNull emptyList()
+                    buildVidnestVideos(server, response)
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            }.orEmpty()
+        }
+    }
+
+    private fun generateNonce(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.toByteString().base64Url().trimEnd('=')
+    }
+
+    private fun decodeVidnestResponse(body: String): VidnestResponseDto? {
+        val envelope = runCatching { body.parseAs<VidnestEncryptedDto>() }.getOrNull()
+        val jsonText = if (envelope != null && envelope.v == 2 && !envelope.d.isNullOrBlank() && !envelope.n.isNullOrBlank()) {
+            decryptVidnestCipher(envelope.d, envelope.n)
+        } else {
+            body
+        }
+        return runCatching { jsonText.parseAs<VidnestResponseDto>() }.getOrNull()
+    }
+
+    private fun decryptVidnestCipher(cipherB64Url: String, nonce: String): String {
+        val normalized = cipherB64Url
+            .replace('-', '+')
+            .replace('_', '/')
+            .let { s ->
+                val pad = (4 - s.length % 4) % 4
+                if (pad == 0) s else s + "=".repeat(pad)
+            }
+        val raw = normalized.decodeBase64()?.toByteArray()
+            ?: throw IllegalArgumentException("Invalid base64url payload")
+        require(raw.size > 12) { "Ciphertext too short" }
+
+        val keyBytes = MessageDigest.getInstance("SHA-256")
+            .digest("$nonce|$VIDNEST_SECRET".toByteArray(Charsets.UTF_8))
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(keyBytes, "AES"),
+            GCMParameterSpec(128, raw, 0, 12),
+        )
+        return cipher.doFinal(raw, 12, raw.size - 12).toString(Charsets.UTF_8)
+    }
+
+    private fun buildVidnestVideos(
+        server: VidnestServer,
+        response: VidnestResponseDto,
+    ): List<Video> {
+        val subtitles = parseSubtitles(response.subtitles)
+        val defaultHeaders = mergeStreamHeaders(null, response.headers)
+
+        val streamItems = response.streams.orEmpty().filter { it.url.isNotBlank() }
+        if (streamItems.isNotEmpty()) {
+            return streamItems
+                .distinctBy { it.url }
+                .flatMap { stream ->
+                    val rawQuality = stream.quality?.takeIf { it.isNotBlank() } ?: "Auto"
+                    val audio = stream.language?.takeIf { it.isNotBlank() } ?: server.audioLabel
+                    val streamHeaders = mergeStreamHeaders(stream.headers, response.headers)
+                    val referer = streamHeaders["Referer"] ?: "$VIDNEST_ORIGIN/"
+                    expandOrSingleVideo(
+                        url = stream.url,
+                        rawQuality = rawQuality,
+                        videoHeaders = streamHeaders,
+                        subtitles = subtitles,
+                        referer = referer,
+                        forceHls = stream.type.equals("hls", ignoreCase = true),
+                        labelGen = { q ->
+                            buildGenericLabel(server.displayName, q, stream.url, audio, subtitles.size)
+                        },
+                    )
+                }
+        }
+
+        val singleUrl = response.url?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val rawQuality = response.quality?.takeIf { it.isNotBlank() } ?: "Auto"
+        val referer = defaultHeaders["Referer"] ?: "$VIDNEST_ORIGIN/"
+        return expandOrSingleVideo(
+            url = singleUrl,
+            rawQuality = rawQuality,
+            videoHeaders = defaultHeaders,
+            subtitles = subtitles,
+            referer = referer,
+            forceHls = response.type.equals("hls", ignoreCase = true),
+            labelGen = { q ->
+                buildGenericLabel(server.displayName, q, singleUrl, server.audioLabel, subtitles.size)
             },
         )
+    }
+
+    private fun mergeStreamHeaders(
+        primary: Map<String, String>?,
+        fallback: Map<String, String>?,
+    ): Headers {
+        val builder = headers.newBuilder()
+        val source = primary?.takeIf { it.isNotEmpty() } ?: fallback
+        if (!source.isNullOrEmpty()) {
+            for ((k, v) in source) {
+                val cleanKey = k.trim()
+                val cleanVal = v.trim()
+                if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) {
+                    builder.set(cleanKey, cleanVal)
+                }
+            }
+            if (source.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                builder.set("Referer", "$VIDNEST_ORIGIN/")
+            }
+        } else {
+            builder.set("Referer", "$VIDNEST_ORIGIN/")
+            builder.set("Origin", VIDNEST_ORIGIN)
+        }
+        return builder.build()
     }
 
     // ─── Encoding ────────────────────────────────────────────────────────────
@@ -192,89 +403,88 @@ class VidboxExtractor(
 
     // ─── Video construction ───────────────────────────────────────────────────
 
+    private fun parseSubtitles(subtitles: List<SubtitleDto>): List<Track> = subtitles.mapNotNull { sub ->
+        val u = sub.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val l = sub.language?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        Track(u, l)
+    }
+
+    private fun expandOrSingleVideo(
+        url: String,
+        rawQuality: String,
+        videoHeaders: Headers,
+        subtitles: List<Track>,
+        referer: String,
+        forceHls: Boolean = false,
+        labelGen: (String) -> String,
+    ): List<Video> {
+        val lower = url.lowercase()
+        val isDash = ".mpd" in lower
+        val isDirectVideo = ".mp4" in lower || ".mkv" in lower || ".webm" in lower || ".avi" in lower
+        val needsExpansion = (!isRealResolution(rawQuality) || forceHls) && !isDash && !isDirectVideo
+
+        if (needsExpansion) {
+            val expanded = runCatching {
+                playlistUtils.extractFromHls(
+                    playlistUrl = url,
+                    referer = referer,
+                    videoNameGen = labelGen,
+                    subtitleList = subtitles,
+                    masterHeaders = videoHeaders,
+                    videoHeaders = videoHeaders,
+                )
+            }.getOrDefault(emptyList())
+
+            if (expanded.isNotEmpty()) return expanded
+        }
+
+        return listOf(
+            Video(
+                url = url,
+                quality = labelGen(rawQuality),
+                videoUrl = url,
+                headers = videoHeaders,
+                subtitleTracks = subtitles,
+            ),
+        )
+    }
+
     private fun buildVideos(
         server: VideasyServer,
         decrypted: VideasyDecryptedResult,
-        baseUrl: String,
+        apiOrigin: String,
     ): List<Video> {
-        val subtitles = decrypted.subtitles.mapNotNull { sub ->
-            val u = sub.url ?: return@mapNotNull null
-            val l = sub.language ?: return@mapNotNull null
-            Track(u, l)
-        }
-
-        val streamOrigin = getOrigin(baseUrl)
+        val subtitles = parseSubtitles(decrypted.subtitles)
         val videoHeaders = headers.newBuilder()
-            .set("Referer", "$streamOrigin/")
-            .set("Origin", streamOrigin)
+            .set("Referer", "$apiOrigin/")
+            .set("Origin", apiOrigin)
             .build()
 
-        // FIX-2: When qualityFilter produces zero results (Videasy returned
-        // "Auto" or blank quality instead of the expected language label),
-        // fall back to the full source list rather than silently returning [].
+        // When qualityFilter produces zero results (Videasy returned "Auto" or blank
+        // instead of the expected language label), fall back to the full list.
         val filteredSources = decrypted.sources?.let { sources ->
             server.qualityFilter?.let { filter ->
                 sources
                     .filter { it.quality.equals(filter, ignoreCase = true) }
-                    .ifEmpty { sources } // ← THE FIX: never discard all sources
+                    .ifEmpty { sources }
             } ?: sources
         }
 
         val videos = when {
             !filteredSources.isNullOrEmpty() -> {
-                // FIX-4: skip blank URLs before dedup — a blank url creates a
-                // Video() with empty videoUrl that the player can't load.
                 filteredSources
                     .filter { it.url.isNotBlank() }
                     .distinctBy { it.url }
                     .flatMap { source ->
                         val rawQuality = source.quality?.takeIf { it.isNotBlank() } ?: "Auto"
-                        val lower = source.url.lowercase()
-                        val isDash = ".mpd" in lower
-                        val isDirectVideo = ".mp4" in lower || ".mkv" in lower || ".webm" in lower || ".avi" in lower
-
-                        // Expand non-resolution labels (e.g. "Auto", "Streamwish", "German")
-                        // unless the URL is already a DASH manifest or direct video file.
-                        val needsExpansion = !isRealResolution(rawQuality) && !isDash && !isDirectVideo
-
-                        if (needsExpansion) {
-                            val expanded = runCatching {
-                                playlistUtils.extractFromHls(
-                                    playlistUrl = source.url,
-                                    referer = "$streamOrigin/",
-                                    videoNameGen = { q ->
-                                        buildVideoLabel(server, q, source.url, subtitles.size)
-                                    },
-                                    subtitleList = subtitles,
-                                    masterHeaders = videoHeaders,
-                                    videoHeaders = videoHeaders,
-                                )
-                            }.getOrDefault(emptyList())
-
-                            // Fallback: if expansion returned nothing (CDN error, redirect, etc.)
-                            // still surface the raw URL so the user can try it manually.
-                            expanded.ifEmpty {
-                                listOf(
-                                    Video(
-                                        url = source.url,
-                                        quality = buildVideoLabel(server, rawQuality, source.url, subtitles.size),
-                                        videoUrl = source.url,
-                                        headers = videoHeaders,
-                                        subtitleTracks = subtitles,
-                                    ),
-                                )
-                            }
-                        } else {
-                            listOf(
-                                Video(
-                                    url = source.url,
-                                    quality = buildVideoLabel(server, rawQuality, source.url, subtitles.size),
-                                    videoUrl = source.url,
-                                    headers = videoHeaders,
-                                    subtitleTracks = subtitles,
-                                ),
-                            )
-                        }
+                        expandOrSingleVideo(
+                            url = source.url,
+                            rawQuality = rawQuality,
+                            videoHeaders = videoHeaders,
+                            subtitles = subtitles,
+                            referer = "$apiOrigin/",
+                            labelGen = { q -> buildVideoLabel(server, q, source.url, subtitles.size) },
+                        )
                     }
             }
 
@@ -291,15 +501,13 @@ class VidboxExtractor(
             }
 
             decrypted.url != null -> {
-                playlistUtils.extractFromHls(
-                    playlistUrl = decrypted.url,
-                    referer = "$streamOrigin/",
-                    videoNameGen = { q ->
-                        buildVideoLabel(server, q, decrypted.url, subtitles.size)
-                    },
-                    subtitleList = subtitles,
-                    masterHeaders = videoHeaders,
+                expandOrSingleVideo(
+                    url = decrypted.url,
+                    rawQuality = "Auto",
                     videoHeaders = videoHeaders,
+                    subtitles = subtitles,
+                    referer = "$apiOrigin/",
+                    labelGen = { q -> buildVideoLabel(server, q, decrypted.url, subtitles.size) },
                 )
             }
 
@@ -317,11 +525,26 @@ class VidboxExtractor(
         url: String,
         subCount: Int,
     ): String {
-        val parts = mutableListOf(server.displayName)
+        val cleanedQuality = if (isLanguageQuality(server, quality)) "" else quality
+        return buildGenericLabel(
+            serverName = server.displayName,
+            quality = cleanedQuality,
+            url = url,
+            audioLabel = server.audioLabel,
+            subCount = subCount,
+        )
+    }
 
-        // FIX-5: skip quality in the label when it IS the language name to
-        // avoid "Killjoy · German · HLS · German audio" duplication.
-        if (!isLanguageQuality(server, quality) && !isGenericQuality(quality)) {
+    private fun buildGenericLabel(
+        serverName: String,
+        quality: String,
+        url: String,
+        audioLabel: String?,
+        subCount: Int,
+    ): String {
+        val parts = mutableListOf(serverName)
+
+        if (!isGenericQuality(quality) && !quality.equals(audioLabel, ignoreCase = true)) {
             parts += quality
         }
 
@@ -335,7 +558,7 @@ class VidboxExtractor(
         }
         container?.let { parts += it }
 
-        server.audioLabel?.let { parts += "$it audio" }
+        audioLabel?.let { parts += "$it audio" }
         if (subCount > 0) parts += "$subCount subs"
 
         return parts.joinToString(" · ")
@@ -344,15 +567,19 @@ class VidboxExtractor(
     // ─── Companions ───────────────────────────────────────────────────────────
 
     companion object {
+        private const val VIDY_ORIGIN = "https://www.vidy.st"
         private const val VIDEASY_API_BASE = "https://api.wecollege.net"
         private const val DECRYPTION_API_URL = "https://enc-dec.app/api/dec-videasy"
+
+        private const val VIDNEST_ORIGIN = "https://vidnest.fun"
+        private const val VIDNEST_API_BASE = "https://promox.vidnest.fun"
+        private const val VIDNEST_SECRET = "K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2"
+
         private const val HEX = "0123456789ABCDEF"
         private const val SERVER_TIMEOUT_MS = 10_000L
 
         private val qualityRegex = Regex("""(\d{3,4})[pP]?""")
 
-        // FIX-1 supporting sets: quality strings that are placeholders,
-        // not real resolution labels, and therefore signal a master playlist.
         private val GENERIC_QUALITY_PLACEHOLDERS = setOf(
             "original",
             "auto",
@@ -481,6 +708,22 @@ class VidboxExtractor(
             ),
         )
 
-        val SERVER_DISPLAY_NAMES: List<String> = VIDEASY_SERVERS.map { it.displayName }
+        val VIDNEST_SERVERS = listOf(
+            VidnestServer(displayName = "Catflix", pathPrefix = "yflix", audioLabel = "Original"),
+            VidnestServer(displayName = "Filxer", pathPrefix = "rogflix", audioLabel = "Original"),
+            VidnestServer(displayName = "Gama", pathPrefix = "vidzee", audioLabel = "Original"),
+            VidnestServer(displayName = "Lamda", pathPrefix = "ophim", audioLabel = "Original"),
+            VidnestServer(displayName = "Beta", pathPrefix = "flixhq", audioLabel = "Original"),
+            VidnestServer(displayName = "Delta", pathPrefix = "allmovies", audioLabel = "Multi"),
+        )
+
+        val VIDNEST_SERVER_NAMES: List<String> = VIDNEST_SERVERS.map { it.displayName }
+
+        val SERVER_DISPLAY_NAMES: List<String> =
+            VIDEASY_SERVERS.map { it.displayName } + VIDNEST_SERVER_NAMES
+
+        val ALL_SERVER_ENTRIES: List<String> =
+            VIDEASY_SERVERS.map { "${it.displayName} (${it.audioLabel ?: "Original"})" } +
+                VIDNEST_SERVERS.map { "${it.displayName} (${it.audioLabel ?: "Original"})" }
     }
 }
