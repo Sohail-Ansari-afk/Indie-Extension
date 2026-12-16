@@ -52,5 +52,23 @@
         "versionId": 1
       }
     ]
+  },
+  {
+    "name": "Aniyomi: Animeverse",
+    "pkg": "eu.kanade.tachiyomi.animeextension.en.animeverse",
+    "apk": "aniyomi-en.animeverse-v14.1.apk",
+    "lang": "en",
+    "code": 1,
+    "version": "14.1",
+    "nsfw": 0,
+    "sources": [
+      {
+        "name": "Animeverse",
+        "lang": "en",
+        "id": "2210523582293472538",
+        "baseUrl": "https://animeverse-web.github.io",
+        "versionId": 1
+      }
+    ]
   }
 ]
