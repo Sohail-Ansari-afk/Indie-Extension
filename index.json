@@ -34,5 +34,23 @@
         "versionId": 1
       }
     ]
+  },
+  {
+    "name": "Aniyomi: VegaMovies",
+    "pkg": "eu.kanade.tachiyomi.animeextension.en.vegamovies",
+    "apk": "aniyomi-en.vegamovies-v14.15.apk",
+    "lang": "en",
+    "code": 15,
+    "version": "14.15",
+    "nsfw": 0,
+    "sources": [
+      {
+        "name": "VegaMovies",
+        "lang": "en",
+        "id": "8978214901884626979",
+        "baseUrl": "https://vegamovies31.co.in",
+        "versionId": 1
+      }
+    ]
   }
 ]
