@@ -1,0 +1,12 @@
+ext {
+    extName = 'VegaMovies'
+    extClass = '.VegaMovies'
+    extVersionCode = 15
+}
+
+apply plugin: "kei.plugins.extension.legacy"
+
+dependencies {
+    implementation(project(':lib:playlistutils'))
+    implementation(project(':lib:cloudflareinterceptor'))
+}
