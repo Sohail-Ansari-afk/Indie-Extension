@@ -2,17 +2,17 @@
   {
     "name": "Aniyomi: Vidbox",
     "pkg": "eu.kanade.tachiyomi.animeextension.en.vidbox",
-    "apk": "aniyomi-en.vidbox-v16.11.apk",
+    "apk": "aniyomi-en.vidbox-v16.12.apk",
     "lang": "en",
-    "code": 11,
-    "version": "16.11",
+    "code": 12,
+    "version": "16.12",
     "nsfw": 0,
     "sources": [
       {
         "name": "Vidbox",
         "lang": "en",
         "id": "9082661136976199656",
-        "baseUrl": "https://www.vidy.st",
+        "baseUrl": "https://vidbox.ac",
         "versionId": 1
       }
     ]
