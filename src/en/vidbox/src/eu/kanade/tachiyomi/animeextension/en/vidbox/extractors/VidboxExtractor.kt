@@ -1,10 +1,11 @@
 package eu.kanade.tachiyomi.animeextension.en.vidbox.extractors
 
 import aniyomi.lib.playlistutils.PlaylistUtils
+import eu.kanade.tachiyomi.animeextension.en.vidbox.HdmoviesItemDto
+import eu.kanade.tachiyomi.animeextension.en.vidbox.HdmoviesSeasonDto
 import eu.kanade.tachiyomi.animeextension.en.vidbox.SeedDto
 import eu.kanade.tachiyomi.animeextension.en.vidbox.SubtitleDto
 import eu.kanade.tachiyomi.animeextension.en.vidbox.VideasyDecryptedResult
-import eu.kanade.tachiyomi.animeextension.en.vidbox.VideasyDecryptionDto
 import eu.kanade.tachiyomi.animeextension.en.vidbox.VideasyServer
 import eu.kanade.tachiyomi.animeextension.en.vidbox.VidnestEncryptedDto
 import eu.kanade.tachiyomi.animeextension.en.vidbox.VidnestResponseDto
@@ -17,13 +18,13 @@ import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.toJsonRequestBody
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
 import java.security.MessageDigest
@@ -65,8 +66,10 @@ class VidboxExtractor(
         val eligibleVidnest = VIDNEST_SERVERS.filter { server ->
             enabledServers.isEmpty() || server.displayName in enabledServers
         }
+        val hdmoviesEnabled = imdbId.isNotBlank() &&
+            (enabledServers.isEmpty() || HDMOVIES_SERVER_NAME in enabledServers)
 
-        if (eligibleVideasy.isEmpty() && eligibleVidnest.isEmpty()) return emptyList()
+        if (eligibleVideasy.isEmpty() && eligibleVidnest.isEmpty() && !hdmoviesEnabled) return emptyList()
 
         val videoList = coroutineScope {
             val videasyDeferred = async {
@@ -86,6 +89,19 @@ class VidboxExtractor(
                     )
                 }
             }
+            val hdmoviesDeferred = async {
+                if (!hdmoviesEnabled) {
+                    emptyList()
+                } else {
+                    extractHdmoviesVideos(
+                        isMovie = isMovie,
+                        imdbId = imdbId,
+                        seasonId = seasonId,
+                        episodeId = episodeId,
+                        baseUrl = baseUrl,
+                    )
+                }
+            }
             val vidnestDeferred = async {
                 if (eligibleVidnest.isEmpty()) {
                     emptyList()
@@ -99,7 +115,7 @@ class VidboxExtractor(
                     )
                 }
             }
-            videasyDeferred.await() + vidnestDeferred.await()
+            videasyDeferred.await() + hdmoviesDeferred.await() + vidnestDeferred.await()
         }
 
         return videoList
@@ -110,6 +126,8 @@ class VidboxExtractor(
                         (qualityPref == "2160" && it.videoTitle.contains("4k", ignoreCase = true))
                 }.thenByDescending {
                     extractQualityValue(it.videoTitle)
+                }.thenByDescending {
+                    streamSpeedPriority(it.videoUrl)
                 },
             )
     }
@@ -135,6 +153,12 @@ class VidboxExtractor(
             .set("Origin", apiOrigin)
             .set("Accept", "*/*")
             .set("Accept-Language", "en-US,en;q=0.9")
+            .set("Sec-Ch-Ua", "\"Chromium\";v=\"137\", \"Not/A)Brand\";v=\"24\"")
+            .set("Sec-Ch-Ua-Mobile", "?0")
+            .set("Sec-Ch-Ua-Platform", "\"Windows\"")
+            .set("Sec-Fetch-Dest", "empty")
+            .set("Sec-Fetch-Mode", "cors")
+            .set("Sec-Fetch-Site", "cross-site")
             .build()
 
         val seed = runCatching {
@@ -157,7 +181,6 @@ class VidboxExtractor(
                         addQueryParameter("tmdbId", tmdbId)
                         if (imdbId.isNotBlank()) addQueryParameter("imdbId", imdbId)
                         if (server.language != null) addQueryParameter("language", server.language)
-                        addQueryParameter("enc", "2")
                         addQueryParameter("seed", seed)
                     }.build()
 
@@ -165,17 +188,12 @@ class VidboxExtractor(
                         GET(serverUrl.toString(), backendHeaders),
                     ).awaitSuccess().bodyString()
 
-                    val requestBody = mapOf(
-                        "text" to encryptedText,
-                        "id" to tmdbId,
-                        "seed" to seed,
-                    ).toJsonRequestBody()
-
-                    val decrypted = client.newCall(POST(DECRYPTION_API_URL, body = requestBody))
-                        .awaitSuccess()
-                        .parseAs<VideasyDecryptionDto>()
-                        .result
-                        ?: return@withTimeoutOrNull emptyList()
+                    val decryptedJson = decryptVideasyPayload(
+                        encB64 = encryptedText,
+                        seed = seed,
+                        mediaId = tmdbId,
+                    )
+                    val decrypted = decryptedJson.parseAs<VideasyDecryptedResult>()
 
                     buildVideos(server, decrypted, apiOrigin)
                 } catch (_: Throwable) {
@@ -184,6 +202,111 @@ class VidboxExtractor(
             }.orEmpty()
         }
     }
+
+    // ─── Hdmovies (vidbox.ac/api/hdmovies/embed) ────────────────────────────
+
+    private suspend fun extractHdmoviesVideos(
+        isMovie: Boolean,
+        imdbId: String,
+        seasonId: String,
+        episodeId: String,
+        baseUrl: String,
+    ): List<Video> = withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+        try {
+            val vidboxOrigin = getOrigin(baseUrl)
+            val embedHeaders = headers.newBuilder()
+                .set("Referer", "$vidboxOrigin/")
+                .build()
+            val mediaType = if (isMovie) "movie" else "tv"
+            val embedHtml = client.newCall(
+                GET("$vidboxOrigin/api/hdmovies/embed?type=$mediaType&id=$imdbId", embedHeaders),
+            ).awaitSuccess().bodyString()
+
+            val iframeUrl = hdmoviesIframeRegex.find(embedHtml)?.groupValues?.get(1)
+                ?.takeIf { it.isNotBlank() } ?: return@withTimeoutOrNull emptyList()
+            val playerOrigin = getOrigin(iframeUrl)
+
+            val playerHtml = client.newCall(
+                GET(iframeUrl, embedHeaders),
+            ).awaitSuccess().bodyString()
+
+            val filePath = hdmoviesFileRegex.find(playerHtml)?.groupValues?.get(1)?.replace("\\/", "/")
+                ?: return@withTimeoutOrNull emptyList()
+            val csrfKey = hdmoviesKeyRegex.find(playerHtml)?.groupValues?.get(1)?.replace("\\/", "/")
+                ?: return@withTimeoutOrNull emptyList()
+            val playlistHost = hdmoviesHrefRegex.find(playerHtml)?.groupValues?.get(1)?.replace("\\/", "/")
+                ?.takeIf { it.isNotBlank() }
+
+            val playlistUrl = if (filePath.startsWith("http")) {
+                filePath
+            } else {
+                "$playerOrigin${if (filePath.startsWith("/")) "" else "/"}$filePath"
+            }
+            val streamHostOrigin = playlistHost?.let {
+                if (it.startsWith("http")) getOrigin(it) else "https://$it"
+            } ?: getOrigin(playlistUrl)
+
+            val postHeaders = headers.newBuilder()
+                .set("Referer", "$playerOrigin/")
+                .set("Origin", playerOrigin)
+                .set("x-csrf-token", csrfKey)
+                .build()
+            val emptyBody = ByteArray(0).toRequestBody(null)
+
+            val itemsJson = client.newCall(POST(playlistUrl, postHeaders, emptyBody))
+                .awaitSuccess().bodyString()
+
+            val audioItems: List<HdmoviesItemDto> = if (isMovie) {
+                runCatching { itemsJson.parseAs<List<HdmoviesItemDto>>() }.getOrDefault(emptyList())
+            } else {
+                val seasons = runCatching { itemsJson.parseAs<List<HdmoviesSeasonDto>>() }.getOrDefault(emptyList())
+                val season = seasons.firstOrNull {
+                    it.id == seasonId || it.title?.contains(seasonId) == true
+                } ?: seasons.firstOrNull()
+                val ep = season?.folder?.firstOrNull {
+                    it.episode == episodeId || it.id?.endsWith("-$episodeId") == true
+                }
+                ep?.folder.orEmpty()
+            }
+
+            if (audioItems.isEmpty()) return@withTimeoutOrNull emptyList()
+
+            val videoHeaders = headers.newBuilder()
+                .set("Referer", "$playerOrigin/")
+                .set("Origin", playerOrigin)
+                .build()
+
+            audioItems
+                .filter { !it.file.isNullOrBlank() }
+                .parallelCatchingFlatMap { item ->
+                    val fileId = item.file!!
+                    val itemUrl = if (fileId.startsWith("http")) {
+                        fileId
+                    } else {
+                        "$streamHostOrigin/playlist/$fileId.txt"
+                    }
+                    val streamUrl = runCatching {
+                        client.newCall(POST(itemUrl, postHeaders, emptyBody))
+                            .awaitSuccess().bodyString().trim()
+                    }.getOrNull()?.takeIf { it.startsWith("http") } ?: return@parallelCatchingFlatMap emptyList()
+
+                    val audioName = item.title?.takeIf { it.isNotBlank() } ?: "Original"
+                    expandOrSingleVideo(
+                        url = streamUrl,
+                        rawQuality = "Auto",
+                        videoHeaders = videoHeaders,
+                        subtitles = emptyList(),
+                        referer = "$playerOrigin/",
+                        forceHls = true,
+                        labelGen = { q ->
+                            buildGenericLabel(HDMOVIES_SERVER_NAME, q, streamUrl, audioName, 0)
+                        },
+                    )
+                }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }.orEmpty()
 
     // ─── Vidnest (promox.vidnest.fun) ─────────────────────────────────────────
 
@@ -202,7 +325,7 @@ class VidboxExtractor(
             .build()
 
         return servers.parallelCatchingFlatMap { server ->
-            withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+            withTimeoutOrNull(VIDNEST_TIMEOUT_MS) {
                 try {
                     val mediaPath = if (isMovie) {
                         "${server.pathPrefix}/movie/$tmdbId"
@@ -329,6 +452,131 @@ class VidboxExtractor(
         return builder.build()
     }
 
+    private fun streamSpeedPriority(url: String): Int {
+        val lower = url.lowercase()
+        if ("luixa456deb.com" in lower) return 0
+        if (".mp4" in lower || ".mkv" in lower || "/mp4/" in lower) return 4
+        if ("goldenkite.top" in lower || "limesail.top" in lower) return 3
+        if ("warmsquare.top" in lower) return 1
+        return 2
+    }
+
+    // ─── Local Videasy decryption (ported from vidy.st) ───────────────────────
+
+    private fun mix32(v: Long): Long {
+        var e = v and 0xFFFFFFFFL
+        e = (e xor (e ushr 16)) and 0xFFFFFFFFL
+        e = (e * 2246822507L) and 0xFFFFFFFFL
+        e = (e xor (e ushr 13)) and 0xFFFFFFFFL
+        e = (e * 3266489909L) and 0xFFFFFFFFL
+        e = (e xor (e ushr 16)) and 0xFFFFFFFFL
+        return e
+    }
+
+    private fun rotl32(v: Long, shift: Int): Long {
+        val e = v and 0xFFFFFFFFL
+        val t = shift and 31
+        if (t == 0) return e
+        return ((e shl t) or (e ushr (32 - t))) and 0xFFFFFFFFL
+    }
+
+    private fun decryptVideasyPayload(encB64: String, seed: String, mediaId: String): String {
+        val normalized = encB64.trim()
+            .replace('-', '+')
+            .replace('_', '/')
+            .let { s ->
+                val pad = (4 - s.length % 4) % 4
+                if (pad == 0) s else s + "=".repeat(pad)
+            }
+        val payload = normalized.decodeBase64()?.toByteArray()
+            ?: throw IllegalArgumentException("Invalid Videasy base64 payload")
+
+        val state: LongArray
+        val initialized: BooleanArray
+        var acc: Long
+
+        if (((seed.length * (seed.length + 1)) and 1) == 1) {
+            state = LongArray(256) { it.toLong() }
+            initialized = BooleanArray(256) { true }
+            var a = 0
+            for (s in 0 until 256) {
+                a = (a + state[s].toInt() + seed[s % seed.length].code) and 255
+                val tmp = state[s]
+                state[s] = state[a]
+                state[a] = tmp
+            }
+            var h = 1732584193L
+            for (idx in seed.indices) {
+                val prod = (seed[idx].code.toLong() * VIDEASY_PRIMES[idx and 15]) and 0xFFFFFFFFL
+                h = rotl32((h xor prod) and 0xFFFFFFFFL, 5)
+            }
+            acc = mix32(h)
+        } else {
+            state = LongArray(61)
+            initialized = BooleanArray(61)
+            var h = 2166136261L
+            for (ch in seed) {
+                h = ((h xor ch.code.toLong()) * 16777619L) and 0xFFFFFFFFL
+            }
+            val idNum = (mediaId.toLongOrNull() ?: 0L) and 0xFFFFFFFFL
+            var sVal = mix32(mix32(h) xor mix32(idNum xor 2654435769L))
+            for (e in 0 until 8) {
+                if (((e * (e + 1)) and 1) == 0) {
+                    val idx = (sVal % 61L).toInt()
+                    sVal = rotl32((sVal + 2654435769L) and 0xFFFFFFFFL, 7 + (e and 7))
+                    state[idx] = (sVal xor mix32(sVal)) and 0xFFFFFFFFL
+                    initialized[idx] = true
+                    sVal = mix32((sVal + idx.toLong()) and 0xFFFFFFFFL)
+                } else {
+                    state[e] = VIDEASY_PRIMES[e and 15]
+                    initialized[e] = true
+                }
+            }
+            acc = mix32(2779096485L xor sVal)
+        }
+
+        var n = 0L
+        var i = 0
+        while (i < payload.size) {
+            val d = (acc % 61L).toInt()
+            val r = if (initialized[d]) 0xFFFFFFFFL else 0L
+            val iVal = if (initialized[d]) state[d] else 0L
+            val sv = (iVal xor ((2654435769L * (n + 1L)) and 0xFFFFFFFFL)) and 0xFFFFFFFFL
+            var lv = ((acc xor sv) or (acc and sv and r)) and 0xFFFFFFFFL
+            val rot2 = ((d.toLong() * 7L) and 31L).toInt()
+            lv = (rotl32((lv + acc) and 0xFFFFFFFFL, d and 31) xor rotl32(acc, rot2)) and 0xFFFFFFFFL
+            acc = mix32((lv + 2654435769L) and 0xFFFFFFFFL)
+            state[d] = acc
+            initialized[d] = true
+            val t = acc
+            n++
+            payload[i] = (payload[i].toInt() xor (t and 0xFFL).toInt()).toByte()
+            i++
+            if (i < payload.size) {
+                payload[i] = (payload[i].toInt() xor ((t ushr 8) and 0xFFL).toInt()).toByte()
+                i++
+            }
+            if (i < payload.size) {
+                payload[i] = (payload[i].toInt() xor ((t ushr 16) and 0xFFL).toInt()).toByte()
+                i++
+            }
+            if (i < payload.size) {
+                payload[i] = (payload[i].toInt() xor ((t ushr 24) and 0xFFL).toInt()).toByte()
+                i++
+            }
+        }
+
+        require(
+            payload.size >= 4 &&
+                payload[0] == 109.toByte() &&
+                payload[1] == 118.toByte() &&
+                payload[2] == 109.toByte() &&
+                payload[3] == 49.toByte(),
+        ) { "Decrypt failed: bad seed or tampered payload" }
+
+        return String(payload, 4, payload.size - 4, Charsets.UTF_8)
+    }
+
     // ─── Encoding ────────────────────────────────────────────────────────────
 
     private fun pctEncode(s: String): String {
@@ -436,6 +684,15 @@ class VidboxExtractor(
             }.getOrDefault(emptyList())
 
             if (expanded.isNotEmpty()) return expanded
+
+            val isPlayable = runCatching {
+                client.newCall(GET(url, videoHeaders)).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val body = resp.body.string()
+                    body.contains("#EXTM3U")
+                }
+            }.getOrDefault(false)
+            if (!isPlayable) return emptyList()
         }
 
         return listOf(
@@ -577,6 +834,20 @@ class VidboxExtractor(
 
         private const val HEX = "0123456789ABCDEF"
         private const val SERVER_TIMEOUT_MS = 10_000L
+        private const val VIDNEST_TIMEOUT_MS = 4_000L
+
+        private val VIDEASY_PRIMES = longArrayOf(
+            1116352408L, 1899447441L, 3049323471L, 3921009573L,
+            961987163L, 1508970993L, 2453635748L, 2870763221L,
+            3624381080L, 310598401L, 607225278L, 1426881987L,
+            1925078388L, 2162078206L, 2614888103L, 3248222580L,
+        )
+
+        private const val HDMOVIES_SERVER_NAME = "Hdmovies"
+        private val hdmoviesIframeRegex = Regex("""<iframe[^>]+src=["']([^"']+)["']""")
+        private val hdmoviesFileRegex = Regex(""""file"\s*:\s*"([^"]+)"""")
+        private val hdmoviesKeyRegex = Regex(""""key"\s*:\s*"([^"]+)"""")
+        private val hdmoviesHrefRegex = Regex(""""href"\s*:\s*"([^"]+)"""")
 
         private val qualityRegex = Regex("""(\d{3,4})[pP]?""")
 
@@ -601,10 +872,22 @@ class VidboxExtractor(
                 audioLabel = "Original",
             ),
             VideasyServer(
-                displayName = "Boise",
+                displayName = "Nashville",
                 apiBase = VIDEASY_API_BASE,
-                path = "boise",
+                path = "nashville",
                 mayHave4K = true,
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Chicago",
+                apiBase = VIDEASY_API_BASE,
+                path = "chicago",
+                audioLabel = "Original",
+            ),
+            VideasyServer(
+                displayName = "Detroit",
+                apiBase = VIDEASY_API_BASE,
+                path = "detroit",
                 audioLabel = "Original",
             ),
             VideasyServer(
@@ -620,12 +903,6 @@ class VidboxExtractor(
                 audioLabel = "Original",
             ),
             VideasyServer(
-                displayName = "Oakland",
-                apiBase = VIDEASY_API_BASE,
-                path = "oakland",
-                audioLabel = "Original",
-            ),
-            VideasyServer(
                 displayName = "Seattle",
                 apiBase = VIDEASY_API_BASE,
                 path = "seattle",
@@ -635,12 +912,6 @@ class VidboxExtractor(
                 displayName = "Phoenix",
                 apiBase = VIDEASY_API_BASE,
                 path = "phoenix",
-                audioLabel = "Original",
-            ),
-            VideasyServer(
-                displayName = "Atlanta",
-                apiBase = VIDEASY_API_BASE,
-                path = "atlanta",
                 audioLabel = "Original",
             ),
             VideasyServer(
@@ -654,24 +925,6 @@ class VidboxExtractor(
                 apiBase = VIDEASY_API_BASE,
                 path = "austin",
                 qualityFilter = "English",
-                audioLabel = "Original",
-            ),
-            VideasyServer(
-                displayName = "Dallas",
-                apiBase = VIDEASY_API_BASE,
-                path = "dallas",
-                audioLabel = "Original",
-            ),
-            VideasyServer(
-                displayName = "Tampa",
-                apiBase = VIDEASY_API_BASE,
-                path = "tampa",
-                audioLabel = "Original",
-            ),
-            VideasyServer(
-                displayName = "Orlando",
-                apiBase = VIDEASY_API_BASE,
-                path = "orlando",
                 audioLabel = "Original",
             ),
             VideasyServer(
@@ -701,6 +954,12 @@ class VidboxExtractor(
                 audioLabel = "Hindi",
             ),
             VideasyServer(
+                displayName = "Mumbai",
+                apiBase = VIDEASY_API_BASE,
+                path = "mumbai",
+                audioLabel = "Hindi",
+            ),
+            VideasyServer(
                 displayName = "Cancun",
                 apiBase = VIDEASY_API_BASE,
                 path = "cancun",
@@ -719,11 +978,22 @@ class VidboxExtractor(
 
         val VIDNEST_SERVER_NAMES: List<String> = VIDNEST_SERVERS.map { it.displayName }
 
+        val NEW_V2_SERVER_NAMES: List<String> = listOf(
+            "Nashville",
+            "Chicago",
+            "Detroit",
+            "Mumbai",
+            HDMOVIES_SERVER_NAME,
+        )
+
         val SERVER_DISPLAY_NAMES: List<String> =
-            VIDEASY_SERVERS.map { it.displayName } + VIDNEST_SERVER_NAMES
+            VIDEASY_SERVERS.map { it.displayName } +
+                listOf(HDMOVIES_SERVER_NAME) +
+                VIDNEST_SERVER_NAMES
 
         val ALL_SERVER_ENTRIES: List<String> =
             VIDEASY_SERVERS.map { "${it.displayName} (${it.audioLabel ?: "Original"})" } +
+                listOf("$HDMOVIES_SERVER_NAME (Hindi / Multi)") +
                 VIDNEST_SERVERS.map { "${it.displayName} (${it.audioLabel ?: "Original"})" }
     }
 }

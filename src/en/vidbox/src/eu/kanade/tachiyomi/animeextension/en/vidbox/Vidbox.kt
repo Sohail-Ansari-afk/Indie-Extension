@@ -59,17 +59,17 @@ class Vidbox :
         val savedServers = getStringSet(PREF_SERVERS_KEY, null)
         if (savedServers != null) {
             val valid = savedServers.filterTo(mutableSetOf()) { it in VidboxExtractor.SERVER_DISPLAY_NAMES }
-            if (!getBoolean(PREF_VIDNEST_MIGRATED_KEY, false)) {
-                valid.addAll(VidboxExtractor.VIDNEST_SERVER_NAMES)
+            if (!getBoolean(PREF_SERVERS_V2_MIGRATED_KEY, false)) {
+                valid.addAll(VidboxExtractor.NEW_V2_SERVER_NAMES)
                 edit()
                     .putStringSet(PREF_SERVERS_KEY, valid.ifEmpty { PREF_SERVERS_DEFAULT })
-                    .putBoolean(PREF_VIDNEST_MIGRATED_KEY, true)
+                    .putBoolean(PREF_SERVERS_V2_MIGRATED_KEY, true)
                     .apply()
             } else if (savedServers.any { it !in VidboxExtractor.SERVER_DISPLAY_NAMES }) {
                 edit().putStringSet(PREF_SERVERS_KEY, valid.ifEmpty { PREF_SERVERS_DEFAULT }).apply()
             }
-        } else if (!getBoolean(PREF_VIDNEST_MIGRATED_KEY, false)) {
-            edit().putBoolean(PREF_VIDNEST_MIGRATED_KEY, true).apply()
+        } else if (!getBoolean(PREF_SERVERS_V2_MIGRATED_KEY, false)) {
+            edit().putBoolean(PREF_SERVERS_V2_MIGRATED_KEY, true).apply()
         }
     }
 
@@ -367,7 +367,7 @@ class Vidbox :
 
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_SERVERS_KEY = "enabled_servers"
-        private const val PREF_VIDNEST_MIGRATED_KEY = "migrated_vidnest_v1"
+        private const val PREF_SERVERS_V2_MIGRATED_KEY = "migrated_servers_v2"
         private val PREF_SERVERS_DEFAULT = VidboxExtractor.SERVER_DISPLAY_NAMES.toSet()
 
         private const val PREF_TMDB_KEY = "tmdb_api_key"
