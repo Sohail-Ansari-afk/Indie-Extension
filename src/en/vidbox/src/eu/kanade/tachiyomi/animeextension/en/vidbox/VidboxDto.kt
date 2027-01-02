@@ -211,3 +211,26 @@ data class VidnestServer(
     val pathPrefix: String,
     val audioLabel: String? = null,
 )
+
+// ============================ Hdmovies ============================
+@Serializable
+data class HdmoviesItemDto(
+    val title: String? = null,
+    val file: String? = null,
+    val translator: String? = null,
+)
+
+@Serializable
+data class HdmoviesEpisodeDto(
+    val episode: String? = null,
+    val title: String? = null,
+    val id: String? = null,
+    val folder: List<HdmoviesItemDto> = emptyList(),
+)
+
+@Serializable
+data class HdmoviesSeasonDto(
+    val title: String? = null,
+    val id: String? = null,
+    val folder: List<HdmoviesEpisodeDto> = emptyList(),
+)
