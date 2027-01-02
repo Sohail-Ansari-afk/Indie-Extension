@@ -49,8 +49,8 @@ object HindiDramaUpboltProxy {
     private const val TAG = "HindiDramaProxy"
     private const val START_TIMEOUT_SEC = 20L
     private const val CHUNK_TIMEOUT_SEC = 20L
-    private const val MAX_PREFETCH_ENTRIES = 4
-    private const val MAX_PREFETCH_BYTES = 12L * 1024 * 1024
+    private const val MAX_PREFETCH_ENTRIES = 8
+    private const val MAX_PREFETCH_BYTES = 24L * 1024 * 1024
     private const val COPY_BUF_SIZE = 65536
     private val EOF_SENTINEL = ByteArray(0)
     private val ERR_SENTINEL = ByteArray(0)
@@ -219,11 +219,12 @@ object HindiDramaUpboltProxy {
             }
         }
 
-        // Index next 2 segments for fast lookahead prefetch during playback.
+        // Index next 4 segments for fast lookahead prefetch during playback & download.
         for (i in segmentUrls.indices) {
             val next = buildList {
-                if (i + 1 < segmentUrls.size) add(segmentUrls[i + 1])
-                if (i + 2 < segmentUrls.size) add(segmentUrls[i + 2])
+                for (offset in 1..4) {
+                    if (i + offset < segmentUrls.size) add(segmentUrls[i + offset])
+                }
             }
             if (next.isNotEmpty()) nextSegMap[segmentUrls[i]] = next
         }
