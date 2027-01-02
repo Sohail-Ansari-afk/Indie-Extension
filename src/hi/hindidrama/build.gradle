@@ -1,7 +1,7 @@
 ext {
     extName = 'HindiDrama'
     extClass = '.HindiDrama'
-    extVersionCode = 7
+    extVersionCode = 8
     isNsfw = false
 }
 

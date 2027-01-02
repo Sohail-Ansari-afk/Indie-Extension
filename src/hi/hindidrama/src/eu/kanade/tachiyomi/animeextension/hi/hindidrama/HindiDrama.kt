@@ -310,7 +310,25 @@ class HindiDrama : AnimeHttpSource() {
             }
         }
 
-        return hosters
+        return hosters.sortedByDescending(::hosterSpeedPriority)
+    }
+
+    private fun hosterSpeedPriority(hoster: Hoster): Int {
+        if (hoster.internalData == "direct") return 5
+        val name = hoster.hosterName.lowercase()
+        val url = hoster.hosterUrl.lowercase()
+        return when {
+            "upbolt" in name || "upbolt" in url -> 0
+            "vidly" in url || "vidrift" in url || "vidhd" in name || "abyss" in name || "abyssplayer" in url -> 2
+            "byse" in name || "byse" in url || "filemoon" in name || "filemoon" in url -> 3
+            "vidara" in name || "vidara" in url || "oisauh" in url ||
+                "lulu" in name || "lulustream" in url || "lplaygo" in url || "luluvdo" in url || "luluvid" in url ||
+                "streamwish" in name || "wish" in url ||
+                "mixdrop" in name || "mixdrop" in url ||
+                "streamtape" in name || "streamtape" in url ||
+                "dood" in name || "dood" in url -> 4
+            else -> 1
+        }
     }
 
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
@@ -995,8 +1013,8 @@ class HindiDrama : AnimeHttpSource() {
             }
             val bonus = when {
                 "direct" in q -> 100
-                "master" in q -> 50
-                ".mp4" in v.videoUrl.lowercase() -> 40
+                ".mp4" in v.videoUrl.lowercase() || ".mkv" in v.videoUrl.lowercase() -> 80
+                "master" in q -> 30
                 else -> 0
             }
             return resScore + bonus
